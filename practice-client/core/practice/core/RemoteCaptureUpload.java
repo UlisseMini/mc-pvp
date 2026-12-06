@@ -28,6 +28,7 @@ public final class RemoteCaptureUpload implements AutoCloseable {
     private boolean recovered;
     private volatile boolean closing;
     private volatile String status="local outbox idle";
+    private long pollMillis=2000;
     public RemoteCaptureUpload(Path directory){this(directory,PORT);}
     RemoteCaptureUpload(Path directory,int port){
         captures=directory.resolve("captures");outbox=directory.resolve("remote-outbox");this.port=port;
@@ -42,7 +43,7 @@ public final class RemoteCaptureUpload implements AutoCloseable {
     public String status(){return status;}
     private void work(){
         while(!closing){try{scan();}catch(Exception e){status="local backlog retained: "+e.getClass().getSimpleName()+": "+e.getMessage();}
-            try{Thread.sleep(2000);}catch(InterruptedException e){if(closing)break;}}
+            try{Thread.sleep(pollMillis);}catch(InterruptedException e){if(closing)break;}}
         try{scan();}catch(Exception ignored){}
     }
     private void scan()throws Exception{
@@ -68,16 +69,23 @@ public final class RemoteCaptureUpload implements AutoCloseable {
             if(Files.exists(ack)||Files.exists(rejected)){parts.remove();continue;}
             if(!part.complete())continue;
             try{
-                if(upload(part.meta,part.file,ack))parts.remove();
+                if(upload(part,ack)){parts.remove();pollMillis=2000;}
             }catch(RejectedPartException bad){
                 Files.createDirectories(outbox);
                 Files.write(rejected,(bad.getMessage()+"\n").getBytes(StandardCharsets.UTF_8),StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
                 status="local part rejected (retained on disk): "+part.file.getFileName()+" ("+bad.getMessage()+")";
                 parts.remove();
+            }catch(ConnectException unavailable){
+                status="local backlog retained: ConnectException: "+unavailable.getMessage();
+                pollMillis=Math.min(30000L,pollMillis*2L);
+                // Local receiver is down; avoid hashing and retrying every queued part in this cycle.
+                break;
             }catch(Exception transientError){
                 status="local backlog retained: "+transientError.getClass().getSimpleName()+": "+transientError.getMessage();
+                break;
             }
         }
+        if(backlog.isEmpty())pollMillis=2000;
     }
     private static final class RejectedPartException extends IOException {
         RejectedPartException(String message){super(message);}
@@ -118,7 +126,16 @@ public final class RemoteCaptureUpload implements AutoCloseable {
         boolean verified;
         long checkedSize=-1;
         FileTime checkedAt;
+        String sha256;
+        long sha256Size=-1;
         Part(Properties meta,Path file,boolean verified){this.meta=meta;this.file=file;this.verified=verified;}
+        String digest(long size)throws Exception{
+            if(sha256!=null&&sha256Size==size)return sha256;
+            MessageDigest digest=MessageDigest.getInstance("SHA-256");
+            try(InputStream in=Files.newInputStream(file)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)digest.update(b,0,n);}
+            StringBuilder hex=new StringBuilder(64);for(byte b:digest.digest())hex.append(String.format("%02x",b&255));
+            sha256=hex.toString();sha256Size=size;return sha256;
+        }
         boolean complete(){
             if(verified)return true;
             try{
@@ -136,20 +153,20 @@ public final class RemoteCaptureUpload implements AutoCloseable {
             }catch(IOException e){return false;}
         }
     }
-    private boolean upload(Properties meta,Path file,Path ack)throws Exception{
+    private boolean upload(Part part,Path ack)throws Exception{
+        Properties meta=part.meta;Path file=part.file;
         long size=Files.size(file);if(size>32L*1024*1024){status="local part exceeds ingest limit; retained "+file.getFileName();return false;}
-        MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream in=Files.newInputStream(file)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)digest.update(b,0,n);}
-        StringBuilder sha=new StringBuilder();for(byte b:digest.digest())sha.append(String.format("%02x",b&255));
+        String sha=part.digest(size);
         HttpURLConnection c=(HttpURLConnection)new URL("http","127.0.0.1",port,"/practice/capture").openConnection(Proxy.NO_PROXY);
         c.setInstanceFollowRedirects(false);c.setConnectTimeout(1000);c.setReadTimeout(5000);c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(size);
         c.setRequestProperty("Content-Type","application/gzip");c.setRequestProperty("X-Practice-Session",meta.getProperty("session"));c.setRequestProperty("X-Practice-Part",file.getFileName().toString());
-        c.setRequestProperty("X-Practice-Host",Base64.getEncoder().encodeToString(meta.getProperty("host","").getBytes(StandardCharsets.UTF_8)));c.setRequestProperty("X-Practice-Sha256",sha.toString());
+        c.setRequestProperty("X-Practice-Host",Base64.getEncoder().encodeToString(meta.getProperty("host","").getBytes(StandardCharsets.UTF_8)));c.setRequestProperty("X-Practice-Sha256",sha);
         try{try(OutputStream out=c.getOutputStream();InputStream in=Files.newInputStream(file)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}
             int code=c.getResponseCode();
             if(code==400)throw new RejectedPartException("local lab HTTP 400");
             if(code!=200)throw new IOException("local lab HTTP "+code);
             String response;try(BufferedReader in=new BufferedReader(new InputStreamReader(c.getInputStream(),StandardCharsets.UTF_8))){response=in.readLine();}
-            if(!sha.toString().equals(response))throw new IOException("local acknowledgement mismatch");
+            if(!sha.equals(response))throw new IOException("local acknowledgement mismatch");
             Files.write(ack,(sha+"\n").getBytes(StandardCharsets.UTF_8),StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);status="local lab acknowledged "+file.getFileName();
             return true;
         }finally{c.disconnect();}

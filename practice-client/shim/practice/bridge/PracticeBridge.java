@@ -48,6 +48,7 @@ public final class PracticeBridge {
     private RemoteCrosshair remoteCrosshair;
     private BedWarsForecastOverlay bedWarsForecast;
     private BowAim bowAim;
+    private BreakGuard breakGuard;
     private final MmcSumoReplay sumoReplay=new MmcSumoReplay();
     private Path directory;
     private Frame frame=Frame.empty();
@@ -74,6 +75,7 @@ public final class PracticeBridge {
         if(sumoCoach!=null)bedWarsForecast=new BedWarsForecastOverlay(directory);
         if(sumoCoach!=null)bowAim=BowAim.hooks=new BowAim(directory,capture);
         if(sumoCoach!=null)remoteCrosshair=RemoteCrosshair.hooks=new RemoteCrosshair(directory);
+        if(sumoCoach!=null)breakGuard=new BreakGuard();
         settings();host.reload(true);
         BotRuntime.start(capture,event.getModConfigurationDirectory().toPath().getParent());
         Runtime.getRuntime().addShutdownHook(new Thread(()->{if(BotRuntime.enabled())BotRuntime.instance.close();if(bedWarsForecast!=null)bedWarsForecast.close();host.close();capture.close();},"practice-close"));
@@ -140,6 +142,7 @@ public final class PracticeBridge {
             sumoCoach.tick(offline.active,capture.remoteLog()!=null);
         }
         CombatCoach.tick(Minecraft.func_71410_x(),offline.active);
+        if(breakGuard!=null)breakGuard.tick(Minecraft.func_71410_x(),offline.active);
         if(remoteCrosshair!=null)remoteCrosshair.replay(offline.active||capture.replay.active());
         if(offline.active){offline.tick();return;}
         offline.openQueuedMatch();
@@ -222,6 +225,7 @@ public final class PracticeBridge {
         if(event.type==2||offline.active)return;
         if(bedWarsForecast!=null)bedWarsForecast.chat(text);
         if(bowAim!=null)bowAim.chat(Minecraft.func_71410_x(),text);
+        if(breakGuard!=null)breakGuard.chat(Minecraft.func_71410_x(),text);
         if(sumoCoach!=null)sumoCoach.labResultChat(text);
         Minecraft mc=Minecraft.func_71410_x();
         net.minecraft.client.multiplayer.ServerData server=mc.func_147104_D();
@@ -312,6 +316,8 @@ public final class PracticeBridge {
         }
         if(remoteCrosshair!=null&&!offline.active&&!capture.replay.active())
             display=remoteCrosshair.hud(display,mc,width,height);
+        if(breakGuard!=null&&!offline.active&&mc.field_71462_r==null)
+            display=breakGuard.hud(display);
         int shapes=0;for(Frame.Rectangle r:display.rectangles){if(++shapes>256)break;
             Gui.func_73734_a(Math.max(0,Math.min(width,r.left)),Math.max(0,Math.min(height,r.top)),Math.max(0,Math.min(width,r.right)),Math.max(0,Math.min(height,r.bottom)),r.color);}
         int count=0;
@@ -434,7 +440,8 @@ public final class PracticeBridge {
         public int func_82362_a(){return 0;}
         public boolean func_71519_b(ICommandSender sender){return true;}
         @Override public List<String> func_180525_a(ICommandSender sender,String[] args,BlockPos pos){
-            if(args.length==1)return func_175762_a(args,Arrays.asList("help","replays","ledger","hud","sumocoach","sumoanalysis","keystrokes","sprint","sprintkb","serversprint","potions","reach","range","crosshair","opening","advantage","ghost","jumpreset","blockhit","oldblock","oldsneak","hurtcam","dynamicfov","remote","capture","record","mark","forecast","bowaim","status","reload","metrics","link","debug","ping"));
+            if(args.length==1)return func_175762_a(args,Arrays.asList("help","replays","ledger","hud","sumocoach","sumoanalysis","keystrokes","sprint","sprintkb","serversprint","potions","reach","range","crosshair","opening","advantage","ghost","jumpreset","blockhit","oldblock","oldsneak","hurtcam","dynamicfov","remote","capture","record","mark","forecast","bowaim","break","status","reload","metrics","link","debug","ping"));
+            if(args.length==2&&args[0].equals("break"))return func_175762_a(args,Arrays.asList("after","now","cancel","status"));
             if(args.length==2&&args[0].equals("help"))return func_175762_a(args,helpTopics);
             if(args[0].equals("serversprint")){
                 if(args.length==2)return func_175762_a(args,Arrays.asList("gain","loss"));
@@ -615,6 +622,9 @@ public final class PracticeBridge {
                 }
                 else if(args[0].equals("bowaim")&&bowAim!=null){
                     say(bowAim.command(args.length==1?"status":String.join(" ",Arrays.copyOfRange(args,1,args.length))));
+                }
+                else if(args[0].equals("break")&&breakGuard!=null){
+                    say(breakGuard.command(Minecraft.func_71410_x(),args));
                 }
                 else if(sumoCoach!=null&&args.length==1&&args[0].equals("sumocoach")){queuedSumoSummary=null;sumoScreenQueued=true;}
                 else if(sumoCoach!=null&&args.length<=2&&(args[0].equals("sumostats")||args[0].equals("sumoanalysis"))){

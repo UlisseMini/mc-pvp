@@ -35,7 +35,9 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
     private volatile Channel active;
     private volatile String session="",match="";
     private volatile boolean offlinePlayback;
-    private volatile boolean recording=true,frames=true,coordination=true,remoteRecording;
+    private volatile boolean recording=true,frames=true,remoteFrames=false,coordination=true,remoteRecording;
+    private final AtomicInteger pendingTasks=new AtomicInteger();
+    private boolean drainingTasks;
     private final RemoteCaptureUpload remoteUpload;
     private volatile String remoteSession="";
     private volatile long tick;
@@ -73,7 +75,9 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
     synchronized void settings(Properties p){
         serverSprint.settings(p);
         boolean next=Boolean.parseBoolean(p.getProperty("capture.enabled","true"));
-        frames=Boolean.parseBoolean(p.getProperty("capture.frames","true"));coordination=Boolean.parseBoolean(p.getProperty("link.enabled","true"));
+        frames=Boolean.parseBoolean(p.getProperty("capture.frames","true"));
+        remoteFrames=Boolean.parseBoolean(p.getProperty("capture.remoteFrames","false"));
+        coordination=Boolean.parseBoolean(p.getProperty("link.enabled","true"));
         String archivePath=p.getProperty("archive.directory","").trim();baseArchive=archivePath.isEmpty()?null:Paths.get(archivePath);
         if(recording&&!next&&log!=null&&active!=null&&loopback(active)){emit("capture_stopped",map("reason","user"),false);finishLog();}recording=next;archiveLocation();
     }
@@ -123,13 +127,13 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
             String name=(remote?"a-client-":"")+session+"-"+System.nanoTime()+(remote?"-events":"")+".jsonl.gz";
             Path path=directory.resolve("captures").resolve(name);
             if(remote){
-                log=new CaptureLog(path,16L*1024*1024,10000,2000,8192,96L*1024*1024,
+                log=new CaptureLog(path,16L*1024*1024,10000,10000,8192,96L*1024*1024,
                     remoteUpload.register(remoteSession,serverHost(c),path));
             }else log=new CaptureLog(path,256L*1024*1024,128);
             emit("capture_start",map("schema",2,"minecraft","1.8.9","protocol",47,"bridge","0.4.0","module_status",host.status(),"clock","unix_ms_shared_host; monotonic_ns_process_local",
                 "packet_bytes","uncompressed PLAY packet id + body, base64","login_recorded",false,
                 "role",remote()?"human-remote":BotRuntime.role(),"server_host",serverHost(c),"server_endpoint",ConnectionScope.host(c),"remote_session",remote()?remoteSession:null,"coordination_allowed",loopback(c),
-                "started_mid_connection",started,"render_sampling_hz",60,"segment_limit_bytes",(remote()?16L:256L)*1024*1024,"max_segments",remote()?10000:128,"rotation_ms",remote()?2000:0),false);
+                "started_mid_connection",started,"render_sampling_hz",remote()?(remoteFrames?60:20):60,"segment_limit_bytes",(remote()?16L:256L)*1024*1024,"max_segments",remote()?10000:128,"rotation_ms",remote()?10000:0),false);
         }
         started=true;
     }
@@ -168,13 +172,14 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
     }
     private long packetId(Object p){synchronized(packetIds){Long id=packetIds.get(p);if(id==null){id=packetSequence.incrementAndGet();packetIds.put(p,id);}return id;}}
     private void wire(String direction,Object packet,Raw raw){
-        long id=packetId(packet);Map<String,Object> meta=map("packet_id",id,"direction",direction,"kind",packet.getClass().getSimpleName(),"bytes",raw.bytes.length);
+        long id=packetId(packet);Map<String,Object> meta=map("packet_id",id,"direction",direction,"kind",GameObservations.SIMPLE_NAME.get(packet.getClass()),"bytes",raw.bytes.length);
         boolean local=loopback(raw.channel),deliver=local||host.wantsRemoteCaptureEvents();
         boolean modulePayload=deliver&&raw.bytes.length<=16384;
-        String encoded=local||modulePayload?Base64.getEncoder().encodeToString(raw.bytes):null;
+        boolean needArchive=local&&!archive.match().isEmpty();
+        String encoded=needArchive||modulePayload?Base64.getEncoder().encodeToString(raw.bytes):null;
         long seq=sequence.incrementAndGet();
         Map<String,Object> data=map("packet",meta,"base64",encoded);
-        if(local){
+        if(needArchive){
             record("packet_wire",seq,raw.ms,raw.ns,data);
         }else{
             CaptureLog writer=log;
@@ -201,7 +206,7 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
         Minecraft mc=Minecraft.func_71410_x();boolean main=mc.func_152345_ab();
         if(!main){if(after)schedulingPacket.remove();else schedulingPacket.set(packet);}
         if(main&&ConnectionScope.canSend(active))BotHooks.apply(packet,after);
-        emit(after?"packet_handler_return":"packet_handler_enter",map("packet_id",packetId(packet),"kind",packet.getClass().getSimpleName(),"main_thread",main),true);
+        emit(after?"packet_handler_return":"packet_handler_enter",map("packet_id",packetId(packet),"kind",GameObservations.SIMPLE_NAME.get(packet.getClass()),"main_thread",main),true);
         if(!after&&main&&ConnectionScope.canSend(active)&&packet instanceof S3FPacketCustomPayload){
             S3FPacketCustomPayload p=(S3FPacketCustomPayload)packet;
             if(CHANNEL.equals(p.func_149169_c()))receive(p.func_180735_b());
@@ -221,20 +226,30 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
             "isCollidedHorizontally",player.field_70123_F,"isCollidedVertically",player.field_70124_G)),false);
     }
     public void clock(String phase){
-        if(observing()&&(!archive.match().isEmpty()||remote()))emit("client_task_drain",map("phase",phase),false);
+        if("start".equals(phase)){
+            if(!observing()||(archive.match().isEmpty()&&!remote())||pendingTasks.getAndSet(0)==0){drainingTasks=false;return;}
+            drainingTasks=true;
+            emit("client_task_drain",map("phase",phase),false);
+        }else if(drainingTasks){
+            drainingTasks=false;
+            if(observing()&&(!archive.match().isEmpty()||remote()))emit("client_task_drain",map("phase",phase),false);
+        }
     }
     /** Called just after queue.add, before releasing the scheduled-task lock. */
     public void queued(){
         Object packet=schedulingPacket.get();schedulingPacket.remove();
-        if(packet!=null&&observing()&&(!archive.match().isEmpty()||remote()))
-            emit("packet_task_enqueued",map("packet_id",packetId(packet),"kind",packet.getClass().getSimpleName()),false);
+        if(packet!=null&&observing()&&(!archive.match().isEmpty()||remote())){
+            pendingTasks.incrementAndGet();
+            emit("packet_task_enqueued",map("packet_id",packetId(packet),"kind",GameObservations.SIMPLE_NAME.get(packet.getClass())),false);
+        }
     }
     void inputEvent(String kind,Map<String,Object> fields){if(observing())emit(kind,fields,true);}
     void tick(long tick,boolean after){
         this.tick=tick;if(!observing()){publisher.close();views.close();archive.end();replay.clear();lastViews=Collections.emptyMap();return;}
         if(!after&&practiceAllowed())publisher.tick();
         Minecraft mc=Minecraft.func_71410_x();if(mc.field_71439_g==null)return;
-        Map<String,Object> sample=GameObservations.state(mc,true);
+        boolean remoteConn=remote();
+        Map<String,Object> sample=GameObservations.state(mc,after||!remoteConn,remoteConn);
         net.minecraft.client.settings.KeyBinding sprint=mc.field_71474_y.field_151444_V;
         sample.put("sprint_key_code",sprint.func_151463_i());
         sample.put("sprint_key_down",sprint.func_151470_d());
@@ -252,7 +267,7 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
     void replayRender(){if(!practiceAllowed()){replay.clear();lastReplayFrame=Collections.emptyMap();return;}Map<String,Object> data=replay.render(Minecraft.func_71410_x());lastReplayFrame=data;host.event(new PracticeEvent("replay_frame",sequence.incrementAndGet(),System.currentTimeMillis(),System.nanoTime(),data));}
     void render(float partial){
         if(offlinePlayback)return;
-        if(!observing()||!frames)return;long now=System.nanoTime();if(now-lastFrame<16666666)return;lastFrame=now;
+        if(!observing()||!frames||(remote()&&!remoteFrames))return;long now=System.nanoTime();if(now-lastFrame<16666666)return;lastFrame=now;
         Map<String,Object> view=GameObservations.state(Minecraft.func_71410_x(),true);view.put("partial_ticks",partial);emit("render_view",view,true);
     }
     Map<String,Object> linkedState(){return lastState;}
@@ -261,7 +276,7 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
         if(offlinePlayback)return;
         if(!practiceAllowed()){
             lastViews=Collections.emptyMap();views.close();publisher.close();
-            if(observing()&&remote()&&System.nanoTime()-lastPose>=16666666){lastPose=System.nanoTime();emit("remote_pose",map("source","a-client","view",GameObservations.remoteReplayView(Minecraft.func_71410_x(),partial)),false);}
+            if(observing()&&remote()){long now=System.nanoTime();if(now-lastPose>=50000000L){lastPose=now;emit("remote_pose",map("source","a-client","view",GameObservations.remoteReplayView(Minecraft.func_71410_x(),partial)),false);}}
             return;
         }
         if(practiceAllowed())publisher.update(Minecraft.func_71410_x(),lastState,partial);
@@ -317,7 +332,7 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
     void emit(String type,Map<String,Object> data,boolean deliver){
         long seq=sequence.incrementAndGet(),ms=System.currentTimeMillis(),ns=System.nanoTime();
         boolean deliverEvent=deliver&&(!remote()||host.wantsRemoteCaptureEvents());
-        Map<String,Object> recordData=deliverEvent&&remote()?new LinkedHashMap<>(data):data;
+        Map<String,Object> recordData=deliverEvent?new LinkedHashMap<>(data):data;
         record(type,seq,ms,ns,recordData);
         if(deliverEvent)enqueue(new PracticeEvent(type,seq,ms,ns,data));
     }
@@ -325,7 +340,7 @@ final class PracticeCapture implements ObserverHooks.Sink,PracticeServices {
         CaptureLog writer=log;
         if(writer==null&&archive.match().isEmpty())return;
         Map<String,Object> row=observation(type,seq,ms,ns,data);
-        if(writer!=null&&remote()&&archive.match().isEmpty()){
+        if(writer!=null&&archive.match().isEmpty()){
             // Observation maps are detached from Minecraft and are no longer mutated by their producers.
             writer.offerDeferred(retainedBytes(data),()->JsonData.encode(row));
         }else{
